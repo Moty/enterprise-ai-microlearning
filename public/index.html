@@ -11,6 +11,7 @@
   
   <!-- Firebase JS SDK (Compat mode for simple CDN integration) -->
   <script src="https://www.gstatic.com/firebasejs/10.14.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.0/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.0/firebase-firestore-compat.js"></script>
 
   <style>
@@ -654,8 +655,11 @@
   <div class="header-actions">
     <div class="status-pill" id="backend-status">
       <span class="status-dot"></span>
-      <span id="backend-label">Cloud Firestore Connected</span>
+      <span id="backend-label">Cloud Firestore (Sign In Required)</span>
     </div>
+    <span id="auth-user-label" style="font-size: 12px; color: var(--text-muted);"></span>
+    <button class="btn btn-outline" id="btn-auth-signin" onclick="signInSme()">Sign In (SME)</button>
+    <button class="btn btn-outline" id="btn-auth-signout" onclick="signOutSme()" style="display: none;">Sign Out</button>
     <button class="btn btn-outline" onclick="loadJobs()">⟳ Refresh Queue</button>
   </div>
 </header>
@@ -774,11 +778,32 @@ const firebaseConfig = {
 };
 
 let db = null;
+let auth = null;
+let currentAuthUser = null;
 try {
   firebase.initializeApp(firebaseConfig);
+  auth = firebase.auth();
   db = firebase.firestore();
 } catch (e) {
   console.warn("Firebase direct SDK initialization notice:", e);
+}
+
+async function signInSme() {
+  if (!auth) {
+    alert("Firebase Auth is not initialized.");
+    return;
+  }
+  try {
+    const provider = new firebase.auth.GoogleAuthProvider();
+    await auth.signInWithPopup(provider);
+  } catch (err) {
+    alert("Sign-in failed: " + (err && err.message ? err.message : err));
+  }
+}
+
+async function signOutSme() {
+  if (!auth) return;
+  await auth.signOut();
 }
 
 // Fallback demo data if Firestore is initially empty or offline
@@ -827,8 +852,8 @@ async function loadJobs() {
   const tbody = document.getElementById('jobs-table-body');
   tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 32px;">Fetching microlearning modules from Cloud Firestore...</td></tr>';
   
-  // 1. Try fetching from Cloud Firestore
-  if (db) {
+  // 1. Try fetching from Cloud Firestore (requires authenticated SME/admin session)
+  if (db && currentAuthUser) {
     try {
       const snapshot = await db.collection('microlearning_jobs').orderBy('created_at', 'desc').limit(50).get();
       if (!snapshot.empty) {
@@ -843,6 +868,9 @@ async function loadJobs() {
       }
     } catch (err) {
       console.warn('Firestore fetch query notice:', err);
+      if (err && err.code === 'permission-denied') {
+        document.getElementById('backend-label').innerText = 'Firestore: SME Role Claim Required';
+      }
     }
   }
 
@@ -997,10 +1025,18 @@ function closeModal() {
 
 async function approveAndPublish(jobId) {
   if (!confirm('Approve this microlearning module and mark ready for LMS release?')) return;
-  
+
   try {
     if (db) {
-      await db.collection('microlearning_jobs').doc(jobId).set({ status: 'completed' }, { merge: true });
+      if (!currentAuthUser) {
+        alert('Please sign in with an authorized SME account before approving.');
+        return;
+      }
+      await db.collection('microlearning_jobs').doc(jobId).update({
+        status: 'completed',
+        reviewed_by: currentAuthUser.uid,
+        reviewed_at: firebase.firestore.FieldValue.serverTimestamp(),
+      });
     }
     const job = allJobs.find(j => j.job_id === jobId);
     if (job) job.status = 'completed';
@@ -1010,7 +1046,11 @@ async function approveAndPublish(jobId) {
     renderJobs();
     updateMetrics();
   } catch(err) {
-    alert('Approval error: ' + err.message);
+    if (err && err.code === 'permission-denied') {
+      alert('Permission denied: your signed-in account must carry the SME or Admin role claim to approve modules.');
+    } else {
+      alert('Approval error: ' + err.message);
+    }
   }
 }
 
@@ -1112,6 +1152,25 @@ function renderClusters() {
 function escapeHtml(str) {
   if (!str) return '';
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+if (auth) {
+  auth.onAuthStateChanged(user => {
+    currentAuthUser = user || null;
+    const signInBtn = document.getElementById('btn-auth-signin');
+    const signOutBtn = document.getElementById('btn-auth-signout');
+    const userLabel = document.getElementById('auth-user-label');
+    if (currentAuthUser) {
+      if (signInBtn) signInBtn.style.display = 'none';
+      if (signOutBtn) signOutBtn.style.display = 'inline-flex';
+      if (userLabel) userLabel.innerText = currentAuthUser.email || currentAuthUser.uid;
+    } else {
+      if (signInBtn) signInBtn.style.display = 'inline-flex';
+      if (signOutBtn) signOutBtn.style.display = 'none';
+      if (userLabel) userLabel.innerText = '';
+    }
+    loadJobs();
+  });
 }
 
 window.onload = loadJobs;

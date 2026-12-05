@@ -1,15 +1,217 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: microlearning_jobs
+// Document ID: {jobId} (pattern: ^[a-zA-Z0-9_-]+$)
+// Access: Backend Python Admin SDK creates, updates render state, and deletes.
+//         Authorized SME/Admin reviewers may read and submit review updates.
+// Fields (backend-managed / immutable to clients):
+//   - job_id: string (required, immutable)
+//   - script: map (required, immutable - VideoScript)
+//   - layout: string (required, immutable - VideoLayout)
+//   - fps: int (required, immutable)
+//   - output_file_path: string or null (optional, immutable)
+//   - subtitles_file_path: string or null (optional, immutable)
+//   - vtt_subtitles_file_path: string or null (optional, immutable)
+//   - additional_vtt_tracks: map (optional, immutable)
+//   - localized_scripts: map (optional, immutable)
+//   - metadata: map (optional, immutable)
+//   - error_message: string or null (optional, immutable)
+//   - created_at: timestamp or string (optional, immutable)
+// Fields (SME review-mutable):
+//   - status: string (required; existing must be reviewable:
+//       'composited', 'completed', 'approved', 'rejected', 'needs_revision';
+//       client update target must be in:
+//       'completed', 'approved', 'rejected', 'needs_revision')
+//   - reviewed_by: string (required on client review update; must equal request.auth.uid)
+//   - reviewed_at: timestamp (required on client review update)
+//   - review_notes: string (optional on client review update, max 2000 chars)
+//
+// Collection: analytics_telemetry
+// Document ID: {docId}
+// Access: Append-only telemetry (authenticated create; SME/Admin read; no update/delete).
+// Fields (ViewershipMetric):
+//   - job_id: string (required, 1..128 chars, ^[a-zA-Z0-9_-]+$)
+//   - recorded_at: timestamp (required)
+//   - views_count: int (optional, 0..1000000000)
+//   - completions_count: int (optional, 0..1000000000)
+//   - avg_watch_time_sec: number (optional, 0..86400)
+//   - hook_dropoff_rate: number (optional, 0..100)
+//   - problem_dropoff_rate: number (optional, 0..100)
+//   - scorm_mastery_rate: number or null (optional, 0..100)
+//   - hook_style: string (optional, 1..64 chars)
+//   - retention_score: number (optional, 0..100)
+//   - user_id: string (optional; if present must equal request.auth.uid)
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Microlearning jobs collection: readable for review dashboard, write allowed for SME review/approval
-    match /microlearning_jobs/{jobId} {
-      allow read, write: if true;
-    }
-    // Analytics telemetry collection
-    match /analytics_telemetry/{docId} {
-      allow read, write: if true;
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
     }
 
+    // Check if the authenticated user has one of the allowed custom-claim roles
+    function hasRole(allowedRoles) {
+      return isAuthenticated() &&
+        ('role' in request.auth.token) &&
+        request.auth.token.role is string &&
+        request.auth.token.role in allowedRoles;
+    }
+
+    // Check if the user is an authorized SME reviewer or admin
+    function isSmeOrAdmin() {
+      return hasRole(['sme', 'admin']);
+    }
+
+    // Verify user_id hasn't been spoofed on create
+    function uidUnchanged() {
+      return !('user_id' in request.resource.data) ||
+        (request.resource.data.user_id is string &&
+         request.resource.data.user_id == request.auth.uid);
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string length
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate optional string (if present, must be string and within length)
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    // Validate optional bounded number (if present, must be int/float in [minVal, maxVal])
+    function isValidOptionalNumberRange(field, minVal, maxVal) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is number &&
+         request.resource.data[field] >= minVal &&
+         request.resource.data[field] <= maxVal);
+    }
+
+    // Validate optional bounded integer (if present, must be int in [minVal, maxVal])
+    function isValidOptionalIntRange(field, minVal, maxVal) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is int &&
+         request.resource.data[field] >= minVal &&
+         request.resource.data[field] <= maxVal);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    // Validates SME review updates on microlearning_jobs
+    function isValidJobReviewUpdate(newData, existingData) {
+      let reviewableStatuses = ['composited', 'completed', 'approved', 'rejected', 'needs_revision'];
+      let targetStatuses = ['completed', 'approved', 'rejected', 'needs_revision'];
+      let reviewFields = ['status', 'reviewed_by', 'reviewed_at', 'review_notes'];
+      let changedKeys = newData.diff(existingData).affectedKeys();
+
+      return ('status' in existingData) &&
+        existingData.status is string &&
+        existingData.status in reviewableStatuses &&
+        changedKeys.hasOnly(reviewFields) &&
+        changedKeys.hasAny(reviewFields) &&
+        hasRequiredFields(['status', 'reviewed_by', 'reviewed_at']) &&
+        newData.status is string &&
+        newData.status in targetStatuses &&
+        newData.reviewed_by is string &&
+        newData.reviewed_by == request.auth.uid &&
+        newData.reviewed_at is timestamp &&
+        isValidOptionalString('review_notes', 0, 2000);
+    }
+
+    // Validates append-only analytics telemetry records
+    function isValidTelemetryRecord(data) {
+      let allowedFields = [
+        'job_id',
+        'views_count',
+        'completions_count',
+        'avg_watch_time_sec',
+        'hook_dropoff_rate',
+        'problem_dropoff_rate',
+        'scorm_mastery_rate',
+        'hook_style',
+        'retention_score',
+        'recorded_at',
+        'user_id'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields) &&
+        hasRequiredFields(['job_id', 'recorded_at']) &&
+        validStringLength('job_id', 1, 128) &&
+        data.job_id.matches('^[a-zA-Z0-9_-]+$') &&
+        data.recorded_at is timestamp &&
+        isValidOptionalIntRange('views_count', 0, 1000000000) &&
+        isValidOptionalIntRange('completions_count', 0, 1000000000) &&
+        isValidOptionalNumberRange('avg_watch_time_sec', 0, 86400) &&
+        isValidOptionalNumberRange('hook_dropoff_rate', 0, 100) &&
+        isValidOptionalNumberRange('problem_dropoff_rate', 0, 100) &&
+        (!('scorm_mastery_rate' in data) ||
+          data.scorm_mastery_rate == null ||
+          (data.scorm_mastery_rate is number &&
+           data.scorm_mastery_rate >= 0 &&
+           data.scorm_mastery_rate <= 100)) &&
+        isValidOptionalString('hook_style', 1, 64) &&
+        isValidOptionalNumberRange('retention_score', 0, 100) &&
+        uidUnchanged();
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Microlearning render & review jobs:
+    // - Backend Python Admin SDK manages creation, render pipeline state, and deletion.
+    // - Authenticated SME / Admin reviewers can read and submit bounded review updates.
+    match /microlearning_jobs/{jobId} {
+      allow read: if isSmeOrAdmin();
+      allow create, delete: if false;
+      allow update: if isSmeOrAdmin() &&
+        isValidJobReviewUpdate(request.resource.data, resource.data);
+    }
+
+    // Append-only learner engagement and retention telemetry:
+    // - Authenticated users may record valid telemetry events.
+    // - Only SME / Admin reviewers can read aggregated telemetry records.
+    // - Updates and deletes are prohibited to preserve auditability.
+    match /analytics_telemetry/{docId} {
+      allow read: if isSmeOrAdmin();
+      allow create: if isAuthenticated() &&
+        isValidTelemetryRecord(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Explicit default deny for all other collections and nested subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
   }
 }
-
